@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Oscillator with Filter Envelope & Pattern</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+  <style>
+    body { font-family: Arial, Helvetica, sans-serif; background:#111; color:#eee; padding:20px; }
+    h2 { margin: 16px 0 8px; }
+    button { font-size:16px; padding:10px 16px; margin:6px; cursor:pointer; border:0; border-radius:8px; background:#2a2a2a; color:#eee; }
+    button:hover { background:#3a3a3a; }
+    #hidden { display:none; }
+    /* Meter */
+    #meterWrap { display:flex; align-items:center; gap:10px; margin-top:20px; }
+    #meterCanvas { width: 320px; height: 28px; background:#222; border-radius:6px; border:1px solid #444; display:block; }
+    #meterLabel { width: 70px; opacity:0.8; text-align:right; }
+  </style>
+</head>
+<body>
+  <h2>Simple Bass Synth</h2>
+
+  <!-- Main Controls -->
+  <div>
+    <button id="startAll">▶️ START BASS</button>
+    <button id="stopAll">⏹️ STOP BASS</button>
+  </div>
+
+  <!-- Volume Control -->
+  <div style="margin-top: 20px;">
+    <label for="volumeSlider" style="display: inline-block; width: 80px;">Volume:</label>
+    <input type="range" id="volumeSlider" min="0" max="0.20" step="0.01" value="0.10" style="width: 200px; margin: 0 10px;">
+    <span id="volumeDisplay">0.10</span>
+  </div>
+
+  <!-- Hidden elements kept for functionality -->
+  <div id="hidden">
+    <!-- Waveform -->
+    <button id="waveSaw">Sawtooth Wave</button>
+    <button id="waveSquare">Square Wave</button>
+    <button id="waveSine">Sine Wave</button>
+
+    <!-- Pitch -->
+    <button id="noteC1">C1</button>
+    <button id="noteC2">C2</button>
+
+    <!-- All sliders and other controls -->
+    <div class="slider-container"><input type="range" id="slider1" /></div>
+    <div class="slider-container"><input type="range" id="slider2" /></div>
+    <div class="slider-container"><input type="range" id="sliderCutoff" /></div>
+    <div class="slider-container"><input type="range" id="sliderResonance" /></div>
+    <div class="slider-container"><input type="range" id="sliderDist" /></div>
+    <select id="oversampleSelect"></select>
+    <div class="slider-container"><input type="range" id="sliderAmp" /></div>
+
+    <div class="slider-container"><input type="range" id="compThreshold" /></div>
+    <div class="slider-container"><input type="range" id="compRatio" /></div>
+    <div class="slider-container"><input type="range" id="compAttack" /></div>
+    <div class="slider-container"><input type="range" id="compRelease" /></div>
+    <div class="slider-container"><input type="range" id="compKnee" /></div>
+
+    <button id="muteComp"></button>
+    <button id="unmuteComp"></button>
+
+    <div class="slider-container"><input type="range" id="eqLow" /></div>
+    <div class="slider-container"><input type="range" id="eqMid" /></div>
+    <div class="slider-container"><input type="range" id="eqHigh" /></div>
+
+    <div class="slider-container"><input type="range" id="reverbDecay" /></div>
+    <div class="slider-container"><input type="range" id="reverbPreDelay" /></div>
+    <div class="slider-container"><input type="range" id="reverbWet" /></div>
+    <button id="bypassReverb"></button>
+    <button id="enableReverb"></button>
+
+    <button id="triggerEnv"></button>
+  </div>
+
+  <!-- Output Meter -->
+  <div id="meterWrap">
+    <canvas id="meterCanvas" width="320" height="28"></canvas>
+    <div id="meterLabel">after FX</div>
+  </div>
+
+  <script>
+    // Wait for Tone.js to load before initializing
+    window.addEventListener('load', function() {
+      if (typeof Tone === 'undefined') {
+        console.error('Tone.js failed to load');
+        document.body.innerHTML = '<h2>Error: Tone.js failed to load. Please refresh the page.</h2>';
+        return;
+      }
+      
+      initSynth();
+    });
+
+    function initSynth() {
+    function midiToFreq(midiNote) { return 440 * Math.pow(2, (midiNote - 69) / 12); }
+
+    // Audio chain setup (without oscillator)
+    const amp = new Tone.Gain(0.10); // Start at 0.10 volume
+    const filter = new Tone.Filter({ type: "lowpass", frequency: 800, Q: 4 }); // Start with open filter
+    const distortion = new Tone.Distortion({ distortion: 0.4, oversample: "4x" });
+    const bassComp = new Tone.Compressor({ threshold: -28, ratio: 4, attack: 0.03, release: 0.12, knee: 6 });
+    const eq = new Tone.EQ3(0, 0, 0);
+    const reverb = new Tone.Reverb({ decay: 2, preDelay: 0.01, wet: 0.3 });
+    const meter = new Tone.Meter({ channels: 1 });
+
+    // Connect the chain (oscillator will be connected when created)
+    amp.connect(filter);
+    filter.connect(distortion);
+
+    let osc = null; // Will be created when needed
+    let pattern = null; // Will be created when needed
+    let isPlaying = false;
+    let isCompMuted = false;
+    let isReverbBypassed = false;
+
+    function updateRouting() {
+      distortion.disconnect();
+      bassComp.disconnect();
+      eq.disconnect();
+      reverb.disconnect();
+      let upstreamNode = isCompMuted ? distortion : (distortion.connect(bassComp), bassComp);
+      upstreamNode.connect(eq);
+      if (isReverbBypassed) { eq.connect(Tone.Destination); eq.connect(meter); }
+      else { eq.connect(reverb); reverb.connect(Tone.Destination); reverb.connect(meter); }
+    }
+
+    updateRouting();
+
+    // Pattern setup function
+    function triggerEnvelope(time) {
+      const freq = filter.frequency;
+      const now = time || Tone.now();
+      const minFreq = 0.001;
+      const attackTime = 0.015;
+      const decayTime  = 0.355;
+      const targetFreq = 1000;
+      const startFreq = Math.max(freq.getValueAtTime(now), minFreq);
+      freq.setValueAtTime(startFreq, now);
+      freq.exponentialRampToValueAtTime(targetFreq, now + attackTime);
+      freq.setTargetAtTime(minFreq, now + attackTime, decayTime / 3);
+    }
+
+    function createPattern() {
+      if (pattern) {
+        try {
+          pattern.stop();
+          pattern.dispose();
+        } catch (e) {
+          console.log("Pattern already disposed");
+        }
+      }
+      
+      Tone.Transport.bpm.value = 140;
+      pattern = new Tone.Part((time) => { triggerEnvelope(time); }, [
+        ["0:0:0", "hit"], ["0:0:2", "hit"], ["0:1:2", "hit"], ["0:2:2", "hit"], ["0:3:2", "hit"]
+      ]);
+      pattern.loop = true; 
+      pattern.loopEnd = "1m";
+      return pattern;
+    }
+
+    function createOscillator() {
+      if (osc) {
+        try {
+          osc.disconnect();
+          osc.dispose();
+        } catch (e) {
+          console.log("Oscillator already disposed");
+        }
+      }
+      osc = new Tone.Oscillator(midiToFreq(24), "sawtooth");
+      osc.connect(amp);
+      return osc;
+    }
+
+    // Start/Stop Everything
+    document.getElementById("startAll").addEventListener("click", async () => {
+      try {
+        await Tone.start();
+        console.log("Audio context started");
+        
+        // Stop everything first if running
+        if (isPlaying) {
+          console.log("Stopping previous session...");
+          if (pattern) {
+            pattern.stop();
+          }
+          Tone.Transport.stop();
+          if (osc) {
+            osc.stop();
+          }
+          isPlaying = false;
+        }
+        
+        // Reset transport completely
+        Tone.Transport.cancel();
+        Tone.Transport.position = 0;
+        console.log("Transport reset");
+        
+        // Create fresh oscillator
+        createOscillator();
+        osc.start();
+        console.log("Fresh oscillator started");
+        
+        // Create fresh pattern
+        createPattern();
+        console.log("Fresh pattern created");
+        
+        // Start everything
+        Tone.Transport.start();
+        pattern.start(0);
+        isPlaying = true;
+        
+        console.log("🎵 Bass synth is running!");
+        
+      } catch (error) {
+        console.error("Error starting bass synth:", error);
+      }
+    });
+    
+    document.getElementById("stopAll").addEventListener("click", () => {
+      try {
+        if (isPlaying) {
+          // Stop pattern
+          if (pattern) {
+            pattern.stop();
+            console.log("Pattern stopped");
+          }
+          
+          // Stop transport
+          Tone.Transport.stop();
+          Tone.Transport.cancel();
+          console.log("Transport stopped and cleared");
+          
+          // Stop oscillator
+          if (osc) { 
+            osc.stop(); 
+            console.log("Oscillator stopped");
+          }
+          
+          isPlaying = false;
+          console.log("🔇 Bass synth stopped");
+        }
+        
+      } catch (error) {
+        console.error("Error stopping bass synth:", error);
+      }
+    });
+
+    // Volume Control
+    const volumeSlider = document.getElementById("volumeSlider");
+    const volumeDisplay = document.getElementById("volumeDisplay");
+    
+    volumeSlider.addEventListener("input", (e) => {
+      const volume = parseFloat(e.target.value);
+      amp.gain.value = volume;
+      volumeDisplay.textContent = volume.toFixed(2);
+    });
+
+    // Meter
+    const meterCanvas = document.getElementById("meterCanvas");
+    const meterCtx = meterCanvas.getContext("2d");
+    let peakHold = false, peakTO = null;
+    function drawMeter() {
+      requestAnimationFrame(drawMeter);
+      const level = meter.getValue();
+      const norm = Math.max(0, Math.min(1, (level + 60) / 60));
+      meterCtx.clearRect(0,0,meterCanvas.width,meterCanvas.height);
+      meterCtx.fillStyle="#222"; meterCtx.fillRect(0,0,meterCanvas.width,meterCanvas.height);
+      let barColor="#0f0";
+      if(level>-12 && level<=-3) barColor="#ff0";
+      if(level>-3) barColor="#f00";
+      meterCtx.fillStyle=barColor;
+      meterCtx.fillRect(0,0,norm*meterCanvas.width,meterCanvas.height);
+      if(level>-3){ peakHold=true; if(peakTO) clearTimeout(peakTO); peakTO=setTimeout(()=>{peakHold=false;},500);}
+      meterCtx.beginPath();
+      meterCtx.arc(meterCanvas.width-10,meterCanvas.height/2,6,0,Math.PI*2);
+      meterCtx.fillStyle=peakHold?"#f00":(level>-12?"#ff0":"#0f0");
+      meterCtx.fill();
+    }
+    drawMeter();
+    } // End of initSynth function
+  </script>
+</body>
+</html>
